@@ -4,6 +4,12 @@
 
 一个网页界面操作的工具，**扫码即可自动登录**，可视化拉取公众号**全部历史文章**和**评论/回复**，一键导出 Markdown / HTML / TXT / PDF，图片自动下载到本地，适合给公众号做离线归档备份。
 
+## 本仓库的改动（基于上游 [wallechfox/wechat-mp-archive](https://github.com/wallechfox/wechat-mp-archive) v1.5，2026-12-13）
+
+- **PDF 导出改用 ego lite**：不再调用系统 Chrome/Edge 的 headless 模式，改由 ego lite 的 `ego-browser nodejs` 执行 `Page.printToPDF`；每篇 PDF 用一个独立任务空间，打印完即关闭。`CHROME_PATH` / `CHROMIUM_PATH` 环境变量不再生效。
+- **启动后用 ego lite 打开工具页面**（未安装 ego lite 时退回系统默认浏览器）。
+- 模式 1 的扫码登录仍用 Playwright 启动的 Chromium：ego lite 不允许导出 Cookie（`Reading cookies is not allowed`），而登录后需要把完整 Cookie 交给 Python 去调公众号后台接口。
+
 ## 更新日志
 
 ### v1.5（2026-10-30）
@@ -173,7 +179,7 @@ output/公众号名_2026-10-19/
 - **模式 3 导入后标题显示「（标题抓取失败）」**：该链接直访被风控或已失效，仍可尝试下载，失败会在列表中报错。
 - **模式 2 有文章反复下载失败（微信读书报「页面无 js_content（62 字节）」）**：这类文章在微读侧只剩索引、没有正文，通常是原文已删除/下架/迁移。微读列表是**索引快照**，下线文章的条目不会立刻清理，所以列表里有、但两边都取不到正文，属于已知限制，重试无效。若某篇只是微读缺正文、原文仍在，工具会自动改走直访回退。
 - **为什么列表条目数比公众号实际文章多（或有重复标题）**：微读索引按自己的收录取并累积历史，同一篇可能因不同 `originalId` 出现多条；本工具按 `originalId`+标题去重后仍可能有残留。
-- **PDF 转换失败**：需系统装有 Chrome 或 Edge，用其 headless 模式转 PDF，无需额外依赖。
+- **PDF 转换失败**：PDF 由 ego lite 浏览器生成，需要已安装 ego lite 且其 `ego-browser` 命令行可用（macOS 上在 `~/.local/bin/ego-browser`）；日志会写明具体原因。
 
 ## 技术要点
 

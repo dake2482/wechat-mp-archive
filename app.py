@@ -23,6 +23,7 @@ import json
 import os
 import random
 import re
+import shutil
 import threading
 import time
 import urllib.parse
@@ -1978,41 +1979,100 @@ def build_full_html(article: dict, content_html: str, comments: dict | None) -> 
     )
 
 
-def find_chromium_executable() -> str | None:
-    """查找系统中可用的 Chrome / Edge / Chromium 可执行文件路径。"""
-    custom = os.environ.get("CHROME_PATH") or os.environ.get("CHROMIUM_PATH")
-    if custom and Path(custom).exists():
-        return custom
-    candidates = []
-    for base in (os.environ.get("PROGRAMFILES"), os.environ.get("PROGRAMFILES(X86)"),
-                 os.environ.get("LOCALAPPDATA")):
-        if base:
-            candidates.append(str(Path(base) / "Google" / "Chrome" / "Application" / "chrome.exe"))
-            candidates.append(str(Path(base) / "Microsoft" / "Edge" / "Application" / "msedge.exe"))
-    candidates.append(str(Path(os.environ.get("WINDIR", r"C:\Windows")) / "SystemApps"
-                         / "Microsoft.MicrosoftEdge_8wekyb3d8bbwe" / "msedge.exe"))
-    for p in candidates:
+# ---------------------------------------------------------------------------
+# 浏览器相关：PDF 导出与打开工具页面都走 ego lite（ego-browser 命令行）
+# ---------------------------------------------------------------------------
+
+EGO_BROWSER_NAME = "ego-browser"
+EGO_LITE_BUNDLE_ID = "com.citrolabs.ego.lite"
+EGO_LITE_APP = "ego lite"
+# PDF 打印串行执行：多个脚本同时开关任务空间会互相干扰
+EGO_PDF_LOCK = threading.Lock()
+
+
+def _ego_browser_bin() -> str | None:
+    """查找 ego lite 自带的 ego-browser 命令行工具。"""
+    found = shutil.which(EGO_BROWSER_NAME)
+    if found:
+        return found
+    fallback = Path.home() / ".local" / "bin" / EGO_BROWSER_NAME
+    return str(fallback) if os.access(fallback, os.X_OK) else None
+
+
+def _run_ego_script(script: str, timeout: float = 60) -> subprocess.CompletedProcess:
+    """把一段 Node 脚本交给 ego lite 执行。"""
+    ego = _ego_browser_bin()
+    if not ego:
+        raise FileNotFoundError(f"未找到 {EGO_BROWSER_NAME}（ego lite 的命令行工具），请确认已安装 ego lite")
+    return subprocess.run([ego, "nodejs"], input=script, capture_output=True,
+                          text=True, timeout=timeout)
+
+
+def open_in_ego_lite(url: str) -> None:
+    """用 ego lite 打开工具页面；没装 ego lite 时退回系统默认浏览器。"""
+    for target in (["-b", EGO_LITE_BUNDLE_ID], ["-a", EGO_LITE_APP]):
         try:
-            if p and Path(p).exists():
-                return p
-        except Exception:
-            continue
-    return None
+            r = subprocess.run(["open", *target, url], capture_output=True, timeout=15)
+        except FileNotFoundError:
+            break              # 没有 open 命令（非 macOS），直接走默认浏览器
+        if r.returncode == 0:
+            return
+    webbrowser.open(url)
 
 
-def export_html_to_pdf(html_path: Path, pdf_path: Path) -> bool:
-    """用系统 Chrome/Edge 的 headless 模式将 HTML 转成 PDF（无需额外依赖）。"""
-    chrome = find_chromium_executable()
-    if not chrome:
-        return False
+def _ego_pdf_script(html_path: Path, pdf_path: Path) -> str:
+    """生成打印单篇 PDF 的脚本：独立任务空间 → 打开 HTML → 打印 → 关闭空间。"""
+    space = "wechat-mp-archive-pdf-" + uuid.uuid4().hex[:8]
+    return (
+        'const fs = await import("node:fs/promises");\n'
+        f"const task = await taskSpace({json.dumps(space)});\n"
+        "try {\n"
+        '  const page = task.page("p1");\n'
+        f'  await page.goto({json.dumps(html_path.resolve().as_uri())}, '
+        '{ timeout: 30000, waitUntil: "domcontentloaded" });\n'
+        "  // 尽量等图片加载完再打印；超时也继续，不因个别图片卡死\n"
+        "  try { await page.waitForFunction("
+        "() => Array.from(document.images).every((img) => img.complete), "
+        "undefined, { timeout: 15000 }); } catch (e) {}\n"
+        '  const r = await page.cdp("Page.printToPDF", { printBackground: true });\n'
+        '  if (!r || !r.data) throw new Error("printToPDF 没有返回数据");\n'
+        f'  await fs.writeFile({json.dumps(str(pdf_path.resolve()))}, Buffer.from(r.data, "base64"));\n'
+        "} finally {\n"
+        "  await task.finish({ keep: [] });\n"
+        "}\n"
+    )
+
+
+def _ego_failure_reason(proc: subprocess.CompletedProcess) -> str:
+    """从 ego-browser 的输出里取出真正的错误行（末行恒为「进程退出码」，没有信息量）。"""
+    lines = [ln.strip() for out in (proc.stderr or "", proc.stdout or "")
+             for ln in out.splitlines() if ln.strip()]
+    for ln in lines:
+        if ln.startswith("Error") or "failed" in ln:
+            return ln[:160]
+    useful = [ln for ln in lines if not ln.startswith("at ") and "exited with code" not in ln]
+    return (useful[-1] if useful else f"退出码 {proc.returncode}")[:160]
+
+
+def export_html_to_pdf(html_path: Path, pdf_path: Path) -> str | None:
+    """用 ego lite 把 HTML 打印成 PDF：成功返回 None，失败返回原因。"""
     try:
         pdf_path.parent.mkdir(parents=True, exist_ok=True)
-        cmd = [chrome, "--headless", "--disable-gpu", "--no-pdf-header-footer",
-               f"--print-to-pdf={str(pdf_path.resolve())}", str(html_path.resolve())]
-        subprocess.run(cmd, capture_output=True, timeout=90)
-        return pdf_path.exists() and pdf_path.stat().st_size > 0
-    except Exception:
-        return False
+        if pdf_path.exists():
+            pdf_path.unlink()    # 先清掉旧文件，避免失败时被误判为成功
+        with EGO_PDF_LOCK:
+            proc = _run_ego_script(_ego_pdf_script(html_path, pdf_path), timeout=90)
+        if proc.returncode != 0:
+            return "ego lite 打印失败：" + _ego_failure_reason(proc)
+        if not pdf_path.exists() or pdf_path.stat().st_size == 0:
+            return "ego lite 没有生成 PDF 文件"
+        return None
+    except FileNotFoundError as e:
+        return str(e)
+    except subprocess.TimeoutExpired:
+        return "ego lite 打印超时（90 秒）"
+    except Exception as e:
+        return f"PDF 转换异常：{e}"
 
 
 def _export_one(art: dict, out_dir: Path, formats: set, comments_by_mid: dict,
@@ -2130,8 +2190,9 @@ def _export_one(art: dict, out_dir: Path, formats: set, comments_by_mid: dict,
         txt = f"# {art['title']}\n\n" + html_to_text(content_html) + comments_to_text(comments)
         (article_dir / f"{fname}.txt").write_text(txt, encoding="utf-8")
     if "pdf" in formats and html_path:
-        if not export_html_to_pdf(html_path, article_dir / f"{fname}.pdf"):
-            logs.append("PDF 转换失败（未检测到 Chrome/Edge）")
+        pdf_err = export_html_to_pdf(html_path, article_dir / f"{fname}.pdf")
+        if pdf_err:
+            logs.append(f"PDF 转换失败：{pdf_err}")
     comment_count = len(comments.get("comments", [])) if comments else 0
     return True, comment_count, logs
 
@@ -2927,8 +2988,9 @@ def reader_export_worker(task_id: str):
                     (article_dir / f"{fname}.txt").write_text(txt, encoding="utf-8")
                 if "pdf" in formats and html_path:
                     pdf_path = article_dir / f"{fname}.pdf"
-                    if not export_html_to_pdf(html_path, pdf_path):
-                        task_log(task, f"  [警告] PDF 转换失败（未检测到 Chrome/Edge）")
+                    pdf_err = export_html_to_pdf(html_path, pdf_path)
+                    if pdf_err:
+                        task_log(task, f"  [警告] PDF 转换失败：{pdf_err}")
                 ok += 1
                 success = True
                 if comments:
@@ -3208,5 +3270,5 @@ if __name__ == "__main__":
     print("微信公众号文章+评论导出工具已启动")
     print("浏览器将自动打开：http://127.0.0.1:5000")
     print("=" * 56)
-    threading.Timer(1.2, lambda: webbrowser.open("http://127.0.0.1:5000")).start()
+    threading.Timer(1.2, lambda: open_in_ego_lite("http://127.0.0.1:5000")).start()
     app.run(host="127.0.0.1", port=5000, debug=False, threaded=True)

@@ -9,6 +9,36 @@
 - **PDF 导出改用 ego lite**：不再调用系统 Chrome/Edge 的 headless 模式，改由 ego lite 的 `ego-browser nodejs` 执行 `Page.printToPDF`；每篇 PDF 用一个独立任务空间，打印完即关闭。`CHROME_PATH` / `CHROMIUM_PATH` 环境变量不再生效。
 - **启动后用 ego lite 打开工具页面**（未安装 ego lite 时退回系统默认浏览器）。
 - 模式 1 的扫码登录仍用 Playwright 启动的 Chromium：ego lite 不允许导出 Cookie（`Reading cookies is not allowed`），而登录后需要把完整 Cookie 交给 Python 去调公众号后台接口。
+- **新增命令行入口 `mp_archive.py`**（不用网页界面）：提供 `login`（微信读书 App 协议扫码登录，二维码在 ego lite 中打开）、`account`（按公众号名/链接/`MP_WXS_id` 整号归档，支持断点续传）与 `article`（单篇下载，直访被风控拦截时自动改走微信读书通道）；文件落在 `output/<公众号名>/<日期_标题>/`。模式 3 的单篇导出逻辑抽成了 `export_url_article()`，网页与命令行共用。
+- **微信读书会话激活与静默续期**：移植自 MIT 协议项目 `WeChat-Publisher`（见 `licenses/WeChat-Publisher.LICENSE`），支持自动激活终端会话（处理 `-2041`）与 401 静默续期，并在网页任务接口 `/api/articles`、`/api/export`、`/api/reader_export` 中默认继承 `config.json` 已保存配置。
+
+## 命令行用法（本仓库新增）
+
+```bash
+# 1. 微信读书扫码登录（二维码在 ego lite 中打开；凭据保存到 config.json）
+python mp_archive.py login [--check 公众号名] [--timeout 300]
+
+# 2. 全号归档（需先 login；中断后原样重跑自动跳过已导出文章）
+python mp_archive.py account <公众号名 | 文章链接 | MP_WXS_id> [选项]
+#   --limit N                   只处理最新的 N 篇（默认全部）
+#   --since YYYY-MM-DD          只要该日期及以后的文章
+#   --list-only                 只列出文章清单，不下载
+#   --links-only                拉取文章列表并补全原文链接，落盘后停止（不下载正文）
+#   --no-short-urls             不逐篇补全原文链接
+#   --force                     已导出的文章也重新导出
+
+# 3. 单篇下载（可一次给多个链接；直接粘贴带标题的分享文本也可以，脚本会自己挑出链接）
+#    先直访，被风控拦住或无正文时自动改走微信读书通道（需先 login）
+python mp_archive.py article https://mp.weixin.qq.com/s/xxxx [更多链接 ...]
+
+# 通用导出参数（article / account 均支持）
+#   --formats md,html,txt,pdf   导出格式，默认四种全要
+#   --no-images                 不下载图片，正文保留远程图片地址
+#   --flat                      直接放在公众号目录下，不建「日期_标题」子文件夹
+#   --out <目录>                输出根目录，默认是仓库下的 output/
+```
+
+退出码：0 全部成功；1 有失败或提前停止；2 用法错误/无可用链接；3 尚未登录微信读书；4 二维码过期或扫码超时；130 被 Ctrl+C 中断。PDF 由 ego lite 生成。
 
 ## 更新日志
 

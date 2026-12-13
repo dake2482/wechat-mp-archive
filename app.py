@@ -18,7 +18,9 @@
 """
 
 import base64
+import contextlib
 import hashlib
+import io
 import json
 import os
 import random
@@ -135,8 +137,9 @@ def _weread_qr_data(sess: requests.Session) -> dict:
     return resp.json()
 
 
-def _weread_exchange_token(sess: requests.Session, auth_code: str) -> dict:
-    device_id = hashlib.md5(uuid.uuid4().bytes).hexdigest()
+def _weread_exchange_token(sess: requests.Session, auth_code: str, device_id: str = "") -> dict:
+    if not device_id:
+        device_id = hashlib.md5(uuid.uuid4().bytes).hexdigest()
     ts = int(time.time() * 1000)
     rand_val = random.randint(0, 999)
     signature = hashlib.sha256(f"{ts}{device_id}{rand_val}".encode()).hexdigest()
@@ -149,7 +152,11 @@ def _weread_exchange_token(sess: requests.Session, auth_code: str) -> dict:
     }
     resp = sess.post("https://i.weread.qq.com/login", json=payload,
                      headers=WEREAD_APP_HEADERS, timeout=12)
-    return resp.json()
+    res = resp.json()
+    # 设备 ID 要和会话一起保存：之后用 refreshToken 静默续期时必须用同一个
+    res["deviceId"] = device_id
+    res["installId"] = payload["installId"]
+    return res
 
 
 def _weread_poll_worker(uuid_val: str):
@@ -496,19 +503,191 @@ def _weread_session() -> requests.Session:
     return sess
 
 
+# ---------------------------------------------------------------------------
+# 微信读书会话：保存、静默续期、带自愈的请求
+#
+# 这一部分的做法参考 yibeigen/WeChat-Publisher（MIT 许可）：
+#   - 会话激活与静默续期的签名算法移植自其 backend/weread_signer.py
+#     （许可证声明见仓库下 licenses/WeChat-Publisher.LICENSE）
+#   - 「401 先续期、-2041 先激活、各只重试一次」参考其 backend/articles.py
+# ---------------------------------------------------------------------------
+
+def save_weread_login(info: dict, cookie: str):
+    """把一次扫码登录的结果完整存下来。Cookie 供各接口直接使用；其余字段供静默续期使用。"""
+    CONFIG["weread_cookie"] = cookie
+    CONFIG["weread_session"] = {
+        "vid": str(info.get("vid") or ""),
+        "skey": info.get("skey") or info.get("accessToken") or "",
+        "accessToken": info.get("accessToken") or "",
+        "refreshToken": info.get("refreshToken") or "",
+        "deviceId": info.get("deviceId") or "",
+        "installId": info.get("installId") or "",
+        "user": (info.get("user") or {}).get("name", ""),
+        "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    save_config()
+
+
+# 微信读书 App 的请求签名（对 libencrypt.so 中 weread::GenSignature 的还原）。
+_WEREAD_SBOX = [
+    52, 202, 85, 64, 29, 182, 147, 198, 49, 48, 41, 53, 50, 167, 184, 17,
+    194, 181, 22, 250, 139, 177, 36, 164, 16, 144, 4, 233, 8, 248, 59, 138,
+    156, 140, 68, 249, 188, 92, 105, 226, 161, 218, 210, 211, 117, 137, 247, 30,
+    45, 80, 86, 215, 114, 83, 191, 34, 251, 32, 15, 1, 46, 69, 135, 110,
+    102, 72, 242, 224, 205, 254, 103, 169, 67, 244, 148, 81, 206, 165, 74, 238,
+    19, 38, 142, 204, 170, 51, 20, 93, 14, 57, 187, 207, 145, 43, 129, 77,
+    234, 153, 236, 26, 44, 133, 197, 217, 54, 116, 75, 24, 225, 241, 61, 157,
+    65, 159, 180, 23, 13, 214, 76, 190, 220, 175, 151, 40, 119, 240, 98, 255,
+    113, 193, 200, 39, 143, 108, 104, 168, 155, 230, 89, 28, 27, 18, 9, 152,
+    78, 63, 6, 55, 0, 186, 31, 10, 25, 47, 201, 213, 208, 87, 73, 111,
+    253, 37, 228, 97, 12, 66, 203, 150, 100, 95, 219, 173, 96, 35, 141, 154,
+    109, 195, 196, 94, 62, 185, 146, 106, 189, 91, 7, 127, 118, 149, 237, 79,
+    171, 132, 122, 128, 231, 120, 199, 229, 235, 115, 131, 107, 252, 56, 70, 125,
+    71, 101, 179, 82, 99, 58, 5, 209, 239, 163, 166, 222, 158, 60, 2, 174,
+    178, 123, 160, 246, 243, 42, 192, 172, 134, 3, 90, 84, 11, 245, 130, 212,
+    126, 227, 223, 176, 216, 221, 33, 232, 124, 136, 162, 121, 88, 112, 183, 21,
+]
+_WEREAD_SIG_SALT = b"5a6f1"
+
+
+def _weread_gen_signature(parts: list) -> str:
+    """两轮「字节置换 → 加盐排序拼接 → 异或循环移位 → SHA256」得到请求签名。"""
+    items = [bytes(_WEREAD_SBOX[b] for b in str(p).encode("utf-8")) for p in parts]
+    items.append(_WEREAD_SIG_SALT)
+    items.sort()
+    data = b"".join(items)
+    if not data:
+        return ""
+    for _ in range(2):
+        xor = 0
+        for b in data:
+            xor ^= b
+        shift = xor % 11
+        n = len(data)
+        data = bytes(data[(i - shift) % n] for i in range(n))
+        data = hashlib.sha256(data).hexdigest().encode("ascii")
+    return data.decode("ascii")
+
+
+def refresh_weread_cookie() -> str:
+    """用长效 refreshToken 静默换新的登录凭据，免去重新扫码。
+
+    成功返回新的 Cookie 串并写回配置；没有保存过设备 ID、或续期失败时返回空串。
+    """
+    saved = CONFIG.get("weread_session") or {}
+    vid, device_id, refresh_token = saved.get("vid"), saved.get("deviceId"), saved.get("refreshToken")
+    if not (vid and device_id and refresh_token):
+        return ""
+    now_ms = int(time.time() * 1000)
+    rand_val = random.randint(0, 999)
+    signature = _weread_gen_signature(["", str(device_id), str(now_ms), str(rand_val), str(refresh_token)])
+    payload = {
+        "refreshToken": refresh_token, "deviceId": str(device_id), "wxToken": 0,
+        "inBackground": 0, "trackId": "", "kickType": 1, "refCgi": "",
+        "timestamp": now_ms, "random": rand_val, "signature": signature,
+        "virtualChannelId": "", "deviceName": "Android",
+    }
+    try:
+        resp = _weread_session().post("https://i.weread.qq.com/login", json=payload,
+                                      headers=WEREAD_APP_HEADERS, timeout=12)
+        data = resp.json()
+    except Exception:
+        return ""
+    if resp.status_code != 200 or not isinstance(data, dict) or not data.get("accessToken"):
+        print(f"[AUTO-REFRESH] 微信读书登录续期失败（HTTP {resp.status_code}）", flush=True)
+        return ""
+    skey = data.get("skey") or data["accessToken"]
+    new_refresh = data.get("refreshToken") or refresh_token
+    CONFIG["weread_cookie"] = f"wr_vid={vid}; wr_skey={skey}; wr_rt={new_refresh}"
+    saved.update({"skey": skey, "accessToken": data["accessToken"], "refreshToken": new_refresh,
+                  "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
+    CONFIG["weread_session"] = saved
+    save_config()
+    print("[AUTO-REFRESH] 微信读书登录凭据已静默续期", flush=True)
+    return CONFIG["weread_cookie"]
+
+
+def weread_request(method: str, url: str, cookie: str, timeout: float = 15, **kw) -> requests.Response:
+    """带自愈的微信读书请求：401 先静默续期，-2041 先激活终端会话，各至多重试一次。
+
+    -2041 是「终端会话未激活」，HTTP 状态码为 499，所以不能只看状态码。
+    """
+    kw["headers"] = {"Cookie": cookie, **(kw.pop("headers", None) or {})}
+    send = lambda: _weread_session().request(method, url, timeout=timeout, **kw)
+    resp = send()
+    if resp.status_code == 401:
+        new_cookie = refresh_weread_cookie()
+        if new_cookie:
+            kw["headers"]["Cookie"] = new_cookie
+            resp = send()
+    is_2041 = lambda r: re.search(r'"err[cC]ode"\s*:\s*-2041', r.text or "") is not None
+    if is_2041(resp):
+        with contextlib.redirect_stdout(io.StringIO()):    # 激活过程的调试输出不上命令行
+            activate_terminal_session(kw["headers"]["Cookie"])
+        time.sleep(1.0)
+        resp = send()
+    return resp
+
+
+# 微信读书已知的业务错误码 → 给人看的说明。未知错误码原样报告。
+WEREAD_ERROR_HINTS = {
+    "-2041": "微信读书要求激活会话：请在手机微信读书 App 里打开任意公众号、读完一篇文章后再试",
+    "-2014": "微信读书限流（请求过于频繁）：请静默 30~60 分钟后再试，期间不要反复重跑",
+    "-2012": "微信读书登录已过期，请重新运行 mp_archive.py login",
+    "-2013": "微信读书鉴权失败，请重新运行 mp_archive.py login",
+    "-2010": "微信读书不认识当前账号，请重新运行 mp_archive.py login",
+}
+
+
+def weread_error_code(resp: requests.Response) -> str:
+    """从微信读书的响应里取业务错误码（形如 "-2041"），没有则返回空串。"""
+    try:
+        data = resp.json()
+    except Exception:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    for key in ("errCode", "errcode", "err_code", "code"):
+        val = data.get(key)
+        if val not in (None, "", 0):
+            return str(val)
+    return ""
+
+
+def weread_raise_for_status(resp: requests.Response, what: str):
+    """检查微信读书接口的响应，失败时抛出带中文说明的 RuntimeError。
+
+    微信读书把业务错误放在 HTTP 499/401 的响应体里，只看状态码会误报成「网络错误」或「Cookie 过期」，
+    所以先读响应体里的错误码。
+    """
+    code = weread_error_code(resp)
+    if code and code != "0":
+        raise RuntimeError(f"{what}失败（errcode={code}）：{WEREAD_ERROR_HINTS.get(code, '请稍后再试')}")
+    if resp.status_code >= 400:
+        raise RuntimeError(f"{what}失败：HTTP {resp.status_code}")
+
+
 def weread_get(cookie: str, path: str, params=None):
-    resp = _weread_session().get(f"{WEREAD_HOST}{path}", params=params,
-                                 headers={"Cookie": cookie}, timeout=30)
-    resp.raise_for_status()
+    resp = weread_request("GET", f"{WEREAD_HOST}{path}", cookie, params=params, timeout=30)
+    weread_raise_for_status(resp, "请求微信读书接口")
     return resp.json()
 
 
 def weread_get_html(cookie: str, path: str, params=None) -> str:
-    sess = _weread_session()
-    sess.headers["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-    resp = sess.get(f"{WEREAD_HOST}{path}", params=params, headers={"Cookie": cookie}, timeout=40)
-    resp.raise_for_status()
+    resp = weread_request("GET", f"{WEREAD_HOST}{path}", cookie, params=params, timeout=40,
+                          headers={"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"})
+    weread_raise_for_status(resp, "请求微信读书接口")
     return resp.text
+
+
+def weread_mp_name(cookie: str, book_id: str) -> str:
+    """取公众号在微信读书里的名称（book/info），失败返回空串。"""
+    try:
+        resp = weread_request("GET", "https://i.weread.qq.com/book/info", cookie,
+                              params={"bookId": book_id}, timeout=10)
+        return str(resp.json().get("title") or "").strip() if resp.status_code == 200 else ""
+    except Exception:
+        return ""
 
 
 def resolve_book_id(cookie: str, keyword: str):
@@ -542,17 +721,42 @@ def resolve_book_id(cookie: str, keyword: str):
         raise RuntimeError("无法从该链接解析出公众号 bookId")
     if re.match(r"^[A-Za-z0-9+/=]{10,}$", keyword):
         return biz_to_book_id(keyword), ""
-    # 按名称搜索
-    try:
-        data = weread_get(cookie, "/store/search",
-                          {"keyword": urllib.parse.quote(keyword), "scope": "2", "v": "2", "count": "10"})
-        for b in data.get("books", []):
-            info = b.get("bookInfo", {})
-            if info.get("bookId", "").startswith("MP_"):
-                return info["bookId"], info.get("title", "")
-    except Exception:
-        pass
+    # 按名称搜索：优先取名称完全一致的公众号，否则取第一个结果
+    matches = search_mp_accounts(cookie, keyword)
+    if matches:
+        norm = lambda s: re.sub(r"\s+", "", s).lower()
+        exact = [m for m in matches if norm(m[1]) == norm(keyword)]
+        return exact[0] if exact else matches[0]
     raise RuntimeError(f"未找到公众号：{keyword}")
+
+
+def search_mp_accounts(cookie: str, keyword: str) -> list:
+    """按名称搜索公众号，返回 [(bookId, title)]，没有匹配返回空列表。
+
+    走 App 接口域名 i.weread.qq.com（需要 App 协议登录得到的 Cookie）。
+    续期与激活由 weread_request 自愈；其他错误码（如 -2014 限流）抛 RuntimeError，不要当成「没搜到」。
+    """
+    try:
+        resp = weread_request("GET", "https://i.weread.qq.com/store/search", cookie,
+                              params={"keyword": keyword, "scope": "2", "count": "10"}, timeout=15)
+        weread_raise_for_status(resp, "搜索公众号")
+        data = resp.json()
+    except RuntimeError:
+        raise
+    except Exception as e:
+        raise RuntimeError(f"搜索公众号失败：{_brief_err(e)}") from e
+    if not isinstance(data, dict):
+        raise RuntimeError("搜索公众号失败：接口返回的结构不符合预期")
+    found, seen = [], set()
+    groups = data.get("results") if isinstance(data.get("results"), list) else [{"books": data.get("books") or []}]
+    for g in groups:
+        for b in (g.get("books") or []) if isinstance(g, dict) else []:
+            info = b.get("bookInfo") if isinstance(b, dict) else None
+            if (isinstance(info, dict) and str(info.get("bookId", "")).startswith("MP_")
+                    and info["bookId"] not in seen):
+                seen.add(info["bookId"])
+                found.append((info["bookId"], (info.get("title") or "").strip()))
+    return found
 
 
 def activate_terminal_session(cookie: str, sess: requests.Session = None) -> bool:
@@ -646,34 +850,13 @@ def fetch_all_articles(cookie: str, book_id: str, task=None, max_articles=0, on_
     page = 0
     first_data = None  # 第一页响应，用于提取公众号名称
     list_mp_name = ""  # 列表响应里的公众号名称（mpInfo.mp_name，最可靠）
-    activated = False  # 是否已尝试激活终端会话（-2041）
     ts_from = _parse_date_ts(date_from)
     ts_to = _parse_date_ts(date_to, end=True)
     while True:
         _check_stop(task)
         page += 1
-        try:
-            data = weread_get(cookie, "/web/mp/articles", {"bookId": book_id, "offset": offset})
-        except requests.HTTPError as e:
-            code = e.response.status_code if e.response is not None else "?"
-            raise RuntimeError(f"文章列表接口 HTTP {code}，Cookie 可能已过期")
-        # 错误码检查（errCode 可能出现在任何一页，不限于第一页）
-        err = str(data.get("errCode", data.get("errcode", "")) or "")
-        if err:
-            # -2041 = 终端会话未激活：自动激活一次后重试
-            if not activated and err in ("-2041", "2041"):
-                activated = True
-                msg = "检测到终端会话未激活(-2041)，正在自动激活移动端会话并重试……"
-                if task:
-                    task_log(task, msg)
-                else:
-                    print(f"[fetch_all_articles] {msg}", flush=True)
-                activate_terminal_session(cookie)
-                time.sleep(1.0)
-                page -= 1
-                continue
-            hint = "（若为 -2041：请在手机「微信读书」App 里打开任意公众号阅读一次以激活）"
-            raise RuntimeError(f"文章列表接口返回错误 errCode={err}，请检查 Cookie / 是否触发风控{hint}")
+        # 续期（401）与会话激活（-2041）都由 weread_get 内部自愈，这里只处理最终结果
+        data = weread_get(cookie, "/web/mp/articles", {"bookId": book_id, "offset": offset})
         reviews = data.get("reviews") or []
         if page == 1:
             first_data = data
@@ -770,6 +953,27 @@ def fetch_all_articles(cookie: str, book_id: str, task=None, max_articles=0, on_
 def fetch_article_html(cookie: str, review_id: str) -> str:
     rid = urllib.parse.quote(review_id)
     return weread_get_html(cookie, "/web/mp/content", {"reviewId": rid})
+
+
+def fetch_article_html_via_weread(url: str, cookie: str) -> str:
+    """通过微信读书内部通道取一篇文章的正文：链接 → reviewId → 正文。
+
+    不经过公众号网页的风控网关，是直访被拦时的退路。失败抛 RuntimeError。
+    """
+    try:
+        resp = weread_request("POST", "https://i.weread.qq.com/mp/getreviewid", cookie,
+                              json={"urls": [url]}, timeout=10)
+        data = resp.json() if resp.status_code == 200 else {}
+    except Exception as e:
+        raise RuntimeError(f"微信读书未能定位这篇文章：{_brief_err(e)}") from e
+    review_id = next((it["reviewId"] for it in (data.get("reviewIds") or [])
+                      if isinstance(it, dict) and it.get("reviewId")), "")
+    if not review_id:
+        raise RuntimeError("微信读书里没有找到这篇文章（可能未被收录，或链接已失效）")
+    html = fetch_article_html(cookie, review_id)
+    if not extract_content_html(html):
+        raise RuntimeError(f"微信读书没有返回正文（{_diagnose_article_html(html)}）")
+    return html
 
 
 def weread_get_ogurl(cookie: str, review_id: str, max_bytes: int = 600_000) -> str:
@@ -869,8 +1073,16 @@ def attach_short_urls(cookie: str, articles: list, task=None, save_path=None) ->
 
 
 def _extract_mp_name_from_article_html(html: str) -> str:
-    """从公众号文章正文 HTML 提取公众号名称（多种 meta / JS 变量兜底）。"""
-    # 1) og:article:author（property）或 name="author"
+    """从公众号文章正文 HTML 提取公众号名称（多种 meta / JS 变量兜底）。
+
+    js_name 是公众号全称，优先取它：meta author / og:article:author 是作者署名，
+    可能是笔名（实测有文章署名「相声」而公众号全称是「相声的技术备忘录」）。
+    """
+    # 1) id="js_name" 的公众号名元素（a 或 span）
+    m = re.search(r'<(?:a|span)[^>]*id="js_name"[^>]*>([^<]+)<', html)
+    if m and m.group(1).strip():
+        return m.group(1).strip()
+    # 2) og:article:author（property）或 name="author"
     name = extract_meta(html, "og:article:author")
     if not name:
         m = re.search(r'<meta\b[^>]*name=["\']author["\'][^>]*content=["\']([^"\']+)["\']', html, re.I)
@@ -2886,6 +3098,65 @@ def fetch_reader_article_comments(article_url: str, creds: dict) -> dict:
     return {"title": title, "comments": all_comments, "total_count": total, "biz": biz, "mid": mid}
 
 
+def export_url_article(url: str, out_dir: Path, formats: set, layout: str = "subdir",
+                       download_images: bool = True, comments: dict | None = None,
+                       raw_html: str = "", fallback_title: str = "文章") -> dict:
+    """单篇导出（模式3 的核心）：直访文章链接 → 提取正文 → 写多格式文件。
+
+    out_dir 是文章子文件夹的上一级：subdir 布局落在 out_dir/<日期_标题>/，flat 布局直接写在 out_dir。
+    raw_html 已抓过时可传入，避免重复请求。返回 {"title", "mp_name", "dir", "fname", "logs"}，失败抛异常。
+    """
+    logs = []
+    if not raw_html:
+        raw_html = fetch_article_html_direct(url)
+    content_html = extract_content_html(raw_html)
+    if not content_html:
+        raise RuntimeError("未提取到正文")
+    title = extract_meta(raw_html, "og:title") or fallback_title
+    mp_name = _extract_mp_name_from_article_html(raw_html)
+    safe = sanitize(title)
+    date = ""
+    m = re.search(r'var\s+ct\s*=\s*["\']?(\d{10})["\']?', raw_html or "")
+    if m:
+        try:
+            date = datetime.fromtimestamp(int(m.group(1))).strftime("%Y-%m-%d")
+        except Exception:
+            date = ""
+    fname = f"{date}_{safe}" if date else safe
+    if layout == "flat":
+        # 平铺：文件直接放 out_dir，图片放「文章文件名_files」
+        article_dir = out_dir
+        media_dir = out_dir / f"{fname}_files"
+        rel_prefix = f"{fname}_files"
+    else:
+        # 每篇一个子文件夹，图片放 images/
+        article_dir = out_dir / fname
+        media_dir = article_dir / "images"
+        rel_prefix = "images"
+    article_dir.mkdir(parents=True, exist_ok=True)
+    if download_images:
+        content_html, img_count = localize_images(content_html, media_dir, rel_prefix)
+        if img_count:
+            logs.append(f"已下载 {img_count} 张图片")
+    art = {"title": title, "body_md": html_to_markdown(content_html),
+           "content_url": url, "time": 0}
+    if "markdown" in formats:
+        (article_dir / f"{fname}.md").write_text(article_to_markdown(art, comments), encoding="utf-8")
+    html_path = None
+    if "html" in formats or "pdf" in formats:
+        full_html = build_full_html(art, content_html, comments)
+        html_path = article_dir / f"{fname}.html"
+        html_path.write_text(full_html, encoding="utf-8")
+    if "txt" in formats:
+        txt = f"# {title}\n\n" + html_to_text(content_html) + comments_to_text(comments)
+        (article_dir / f"{fname}.txt").write_text(txt, encoding="utf-8")
+    if "pdf" in formats and html_path:
+        pdf_err = export_html_to_pdf(html_path, article_dir / f"{fname}.pdf")
+        if pdf_err:
+            logs.append(f"[警告] PDF 转换失败：{pdf_err}")
+    return {"title": title, "mp_name": mp_name, "dir": str(article_dir), "fname": fname, "logs": logs}
+
+
 def reader_export_worker(task_id: str):
     """读者模式导出：按粘贴的链接逐篇抓正文 + 精选评论，写多格式。"""
     task = TASKS[task_id]
@@ -2932,65 +3203,23 @@ def reader_export_worker(task_id: str):
             title = f"文章{i}"
             err_msg = ""
             success = False
+            comments = None
+            if cfg.get("fetch_comments"):
+                try:
+                    comments = fetch_reader_article_comments(url, creds)
+                    if comments.get("comments"):
+                        task_log(task, f"    已抓取 {len(comments['comments'])} 条精选评论")
+                    elif comments.get("note"):
+                        task_log(task, f"    {comments['note']}")
+                except Exception as e:
+                    task_log(task, f"    [评论失败] {e}")
             try:
-                raw_html = fetch_article_html_direct(url)
-                content_html = extract_content_html(raw_html)
-                if not content_html:
-                    raise RuntimeError("未提取到正文")
-                title = extract_meta(raw_html, "og:title") or f"文章{i}"
-                safe = sanitize(title)
-                date = ""
-                m = re.search(r'var\s+ct\s*=\s*["\']?(\d{10})["\']?', raw_html or "")
-                if m:
-                    try:
-                        date = datetime.fromtimestamp(int(m.group(1))).strftime("%Y-%m-%d")
-                    except Exception:
-                        date = ""
-                fname = f"{date}_{safe}" if date else safe
-                if layout == "flat":
-                    # 平铺：文件直接放 out_dir，图片放「文章文件名_files」
-                    article_dir = out_dir
-                    media_dir = out_dir / f"{fname}_files"
-                    rel_prefix = f"{fname}_files"
-                else:
-                    # 每篇一个子文件夹，图片放 images/
-                    article_dir = out_dir / fname
-                    media_dir = article_dir / "images"
-                    rel_prefix = "images"
-                article_dir.mkdir(parents=True, exist_ok=True)
+                info = export_url_article(url, out_dir, formats, layout, download_images,
+                                          comments=comments, fallback_title=title)
+                title = info["title"]
                 task_log(task, f"[{i}/{len(urls)}] {title[:40]}")
-                if download_images:
-                    content_html, img_count = localize_images(content_html, media_dir, rel_prefix)
-                    if img_count:
-                        task_log(task, f"    已下载 {img_count} 张图片")
-                art = {"title": title, "body_md": html_to_markdown(content_html),
-                       "content_url": url, "time": 0}
-                comments = None
-                if cfg.get("fetch_comments"):
-                    try:
-                        comments = fetch_reader_article_comments(url, creds)
-                        if comments.get("comments"):
-                            task_log(task, f"    已抓取 {len(comments['comments'])} 条精选评论")
-                        elif comments.get("note"):
-                            task_log(task, f"    {comments['note']}")
-                    except Exception as e:
-                        task_log(task, f"    [评论失败] {e}")
-                if "markdown" in formats:
-                    (article_dir / f"{fname}.md").write_text(article_to_markdown(art, comments), encoding="utf-8")
-                if "html" in formats or "pdf" in formats:
-                    full_html = build_full_html(art, content_html, comments)
-                    html_path = article_dir / f"{fname}.html"
-                    html_path.write_text(full_html, encoding="utf-8")
-                else:
-                    html_path = None
-                if "txt" in formats:
-                    txt = f"# {title}\n\n" + html_to_text(content_html) + comments_to_text(comments)
-                    (article_dir / f"{fname}.txt").write_text(txt, encoding="utf-8")
-                if "pdf" in formats and html_path:
-                    pdf_path = article_dir / f"{fname}.pdf"
-                    pdf_err = export_html_to_pdf(html_path, pdf_path)
-                    if pdf_err:
-                        task_log(task, f"  [警告] PDF 转换失败：{pdf_err}")
+                for lg in info["logs"]:
+                    task_log(task, f"    {lg}")
                 ok += 1
                 success = True
                 if comments:
@@ -3059,7 +3288,7 @@ def api_config():
     global CONFIG
     if request.method == "POST":
         data = request.get_json(force=True) or {}
-        for k in ("weread_cookie", "token", "fingerprint", "mp_cookie", "keyword", "mp_name",
+        for k in ("weread_cookie", "token", "fingerprint", "mp_cookie", "mode", "keyword", "mp_name",
                   "output_dir", "fetch_comments", "max_articles", "export_formats",
                   "layout", "download_images", "threads", "fetch_short_urls",
                   "article_source"):
@@ -3134,10 +3363,11 @@ def fetch_articles_worker(tid):
 @app.route("/api/articles", methods=["POST"])
 def api_articles():
     data = request.get_json(force=True) or {}
+    cfg = {**CONFIG, **data}
     tid = new_task_id()
     with TASKS_LOCK:
         TASKS[tid] = {"status": "running", "log": [], "result": None, "error": None,
-                      "cfg": data, "stop": False}
+                      "cfg": cfg, "stop": False}
     threading.Thread(target=fetch_articles_worker, args=(tid,), daemon=True).start()
     return jsonify({"ok": True, "task_id": tid})
 
@@ -3157,10 +3387,11 @@ def api_articles_stop():
 @app.route("/api/export", methods=["POST"])
 def api_export():
     data = request.get_json(force=True) or {}
+    cfg = {**CONFIG, **data}
     tid = new_task_id()
     with TASKS_LOCK:
         TASKS[tid] = {"status": "running", "log": [], "result": None, "error": None,
-                      "cfg": data, "stop": False}
+                      "cfg": cfg, "stop": False}
     threading.Thread(target=export_worker, args=(tid,), daemon=True).start()
     return jsonify({"ok": True, "task_id": tid})
 
@@ -3245,10 +3476,11 @@ def api_reader_mp_articles():
 @app.route("/api/reader_export", methods=["POST"])
 def api_reader_export():
     data = request.get_json(force=True) or {}
+    cfg = {**CONFIG, **data}
     tid = new_task_id()
     with TASKS_LOCK:
         TASKS[tid] = {"status": "running", "log": [], "result": None, "error": None,
-                      "cfg": data, "stop": False}
+                      "cfg": cfg, "stop": False}
     threading.Thread(target=reader_export_worker, args=(tid,), daemon=True).start()
     return jsonify({"ok": True, "task_id": tid})
 
